@@ -129,3 +129,68 @@ def change_password():
             return redirect(url_for("dashboard"))
     return render_template("password.html")
 
+@app.route("/")
+@login_required
+def dashboard():
+    result = g.db.execute(text("""
+ SELECT (SELECT count(*) FROM rooms WHERE active) AS rooms,
+ (SELECT count(*) FROM bookings WHERE status IN ('reserved','checked_in')
+ AND arrival<=CURRENT_DATE AND departure>CURRENT_DATE) AS occupied,
+ (SELECT count(*) FROM bookings WHERE status='reserved' AND arrival=CURRENT_DATE) AS arrivals,
+ (SELECT count(*) FROM bookings WHERE status='checked_in' AND departure<=CURRENT_DATE) AS departures,
+ (SELECT count(*) FROM room_tasks WHERE status IN ('planned','in_progress') AND planned_on<=CURRENT_DATE) AS tasks,
+ (SELECT coalesce(sum(amount),0) FROM payments WHERE paid_at::date=CURRENT_DATE) AS revenue
+ """)).mappings().one()
+    return render_template("dashboard.html", stats=result)
+
+# Строковые обозначения внешних ключей вместо неинформативных номеров ID.
+def label(obj, table):
+    if table == "guests":
+        return f"{obj.last_name} {obj.first_name} {obj.patronymic or ''}".strip()
+    if table == "rooms":
+        return f"№ {obj.number} · корпус {obj.building_id} · ID {obj.id}"
+    if hasattr(obj,"name"):
+        return obj.name
+    if hasattr(obj,"full_name"):
+        return obj.full_name
+    if table=="bookings":
+        return f"Бронь №{obj.id} · {obj.arrival:%d.%m.%Y} — {obj.departure:%d.%m.%Y}"
+    return f"№ {obj.id}"
+
+def label_expression(model, table):
+    if table=="guests":
+        return func.concat_ws(" ",model.last_name,model.first_name,model.patronymic)
+    if table=="rooms":
+        return func.concat("№ ",model.number," · корпус ",model.building_id)
+    if hasattr(model,"name"):
+        return model.name
+    if hasattr(model,"full_name"):
+        return model.full_name
+    return cast(model.id,String)
+
+def ref_options(field, creation=False):
+    m = MODELS[field.ref]
+    stmt = select(m)
+    if creation and field.ref=="stays":
+        stmt=stmt.where(m.check_out.is_(None))
+    if creation and field.ref=="rooms":
+        stmt=stmt.where(m.active.is_(True))
+    return [(x.id,label(x,field.ref)) for x in g.db.scalars(stmt.order_by(m.id)).all()]
+
+def show_value(value, field, refs):
+    if value is None:
+        return "—"
+    if field.kind=="ref":
+        return refs.get(field.ref,{}).get(value,f"№ {value}")
+    if field.kind=="choice":
+        return STATUSES.get(value,value)
+    if isinstance(value,bool):
+        return "Да" if value else "Нет"
+    if isinstance(value,datetime):
+        return value.strftime("%d.%m.%Y %H:%M")
+    if isinstance(value,date):
+        return value.strftime("%d.%m.%Y")
+    if isinstance(value,Decimal):
+        return f"{value:,.2f}".replace(","," ").replace(".",",")
+    return str(value)
+
